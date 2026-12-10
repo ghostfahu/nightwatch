@@ -80,29 +80,13 @@ def _provider():
     if p:
         return p
     for name, var in (("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"),
-                      ("gemini", "GEMINI_API_KEYS"), ("gemini", "GEMINI_API_KEY")):
+                      ("gemini", "GEMINI_API_KEY"), ("gemini", "GEMINI_API_KEYS")):
         if os.getenv(var):
             return name
     raise CompileError("no LLM API key configured")
 
 
 _client = None
-_attempt = 0
-
-
-_models_cache = None
-_bad_models = set()
-
-
-def _gemini_keys():
-    return [k.strip() for k in (os.getenv("GEMINI_API_KEYS", "") + "," + os.getenv("GEMINI_API_KEY", "")).split(",") if k.strip()]
-
-
-async def _gemini_models(keys):
-    env = os.getenv("GEMINI_MODELS") or os.getenv("LLM_MODEL")
-    if env:
-        return [m.strip() for m in env.split(",") if m.strip()]
-    return ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
 
 
 def _http():
@@ -110,6 +94,83 @@ def _http():
     if _client is None:
         _client = httpx.AsyncClient(timeout=httpx.Timeout(7.0, connect=3.0))
     return _client
+
+
+_gem_models = None   # discovered working-model order
+_gem_bad = set()
+_gem_rr = 0
+
+
+def _gem_keys():
+    raw = os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or ""
+    ks = [k.strip() for k in raw.split(",") if k.strip()]
+    if not ks:
+        raise CompileError("no LLM API key configured")
+    return ks
+
+
+async def _gem_discover(key):
+    """Ask Google which models this key can really use."""
+    global _gem_models
+    names = []
+    try:
+        r = await _http().get("https://generativelanguage.googleapis.com/v1beta/models",
+                              params={"key": key, "pageSize": 200}, timeout=5.0)
+        r.raise_for_status()
+        for m in r.json().get("models", []):
+            n = m.get("name", "").split("/")[-1]
+            if "generateContent" in m.get("supportedGenerationMethods", []) and "gemini" in n:
+                names.append(n)
+    except Exception as e:
+        print("model discovery failed:", repr(e)[:200], flush=True)
+    def rank(n):
+        bad = any(x in n for x in ("image", "tts", "live", "audio", "embed", "robotics", "computer", "thinking", "preview", "exp", "vision", "pro"))
+        return (bad, "lite" in n, "flash" not in n, n)
+    names = sorted(set(names), key=rank)
+    if names:
+        _gem_models = names
+        print("gemini models:", names[:6], flush=True)
+
+
+async def _ask_gemini(user, timeout):
+    global _gem_rr
+    keys = _gem_keys()
+    env_m = [m.strip() for m in os.getenv("LLM_MODEL", "").split(",") if m.strip()]
+    models = env_m or _gem_models or ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
+    last = None
+    for model in models:
+        if model in _gem_bad:
+            continue
+        key = keys[_gem_rr % len(keys)]
+        _gem_rr += 1
+        cfg = {"temperature": 0, "responseMimeType": "application/json"}
+        if "2.5" in model:
+            cfg["thinkingConfig"] = {"thinkingBudget": int(os.getenv("GEMINI_THINKING", "0"))}
+        try:
+            r = await _http().post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                timeout=timeout, params={"key": key},
+                json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                      "contents": [{"role": "user", "parts": [{"text": user}]}],
+                      "generationConfig": cfg})
+            if r.status_code == 404:
+                _gem_bad.add(model)
+                if not env_m and _gem_models is None:
+                    await _gem_discover(key)
+                    if _gem_models:
+                        return await _ask_gemini(user, timeout)
+                last = CompileError("model %s not found" % model)
+                continue
+            r.raise_for_status()
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            return "".join(x.get("text", "") for x in parts)
+        except httpx.HTTPStatusError as e:
+            last = e
+            if e.response.status_code in (429, 500, 503):
+                continue
+            raise
+    raise last or CompileError("no gemini model available")
+
 
 
 async def _ask_llm(text, timeout):
@@ -136,31 +197,7 @@ async def _ask_llm(text, timeout):
         r.raise_for_status()
         return r.json()["choices"][0]["message"]["content"]
     if p == "gemini":
-        global _attempt
-        keys = _gemini_keys()
-        if not keys:
-            raise CompileError("no LLM API key configured")
-        models = [m for m in await _gemini_models(keys) if m not in _bad_models] or list(await _gemini_models(keys))
-        pairs = [(m, k) for m in models for k in keys]
-        model, key = pairs[_attempt % len(pairs)]
-        _attempt += 1
-        cfg = {"temperature": 0, "responseMimeType": "application/json"}
-        if "2.5" in model:
-            cfg["thinkingConfig"] = {"thinkingBudget": int(os.getenv("GEMINI_THINKING", "0"))}
-        r = await _http().post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            timeout=timeout, headers={"x-goog-api-key": key},
-            json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                  "contents": [{"role": "user", "parts": [{"text": user}]}],
-                  "generationConfig": cfg})
-        if r.status_code >= 400:
-            print("GEMINI ERROR", model, r.status_code, r.text[:300].replace("\n", " "), flush=True)
-        if r.status_code == 404:
-            _bad_models.add(model)
-            print("model unavailable, skipping:", model, flush=True)
-        r.raise_for_status()
-        parts = r.json()["candidates"][0]["content"]["parts"]
-        return "".join(x.get("text", "") for x in parts)
+        return await _ask_gemini(user, timeout)
     raise CompileError("unknown provider " + p)
 
 
