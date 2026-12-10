@@ -80,13 +80,29 @@ def _provider():
     if p:
         return p
     for name, var in (("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"),
-                      ("gemini", "GEMINI_API_KEY")):
+                      ("gemini", "GEMINI_API_KEYS"), ("gemini", "GEMINI_API_KEY")):
         if os.getenv(var):
             return name
     raise CompileError("no LLM API key configured")
 
 
 _client = None
+_attempt = 0
+
+
+_models_cache = None
+_bad_models = set()
+
+
+def _gemini_keys():
+    return [k.strip() for k in (os.getenv("GEMINI_API_KEYS", "") + "," + os.getenv("GEMINI_API_KEY", "")).split(",") if k.strip()]
+
+
+async def _gemini_models(keys):
+    env = os.getenv("GEMINI_MODELS") or os.getenv("LLM_MODEL")
+    if env:
+        return [m.strip() for m in env.split(",") if m.strip()]
+    return ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"]
 
 
 def _http():
@@ -120,16 +136,26 @@ async def _ask_llm(text, timeout):
         r.raise_for_status()
         return r.json()["choices"][0]["message"]["content"]
     if p == "gemini":
-        model = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+        global _attempt
+        keys = _gemini_keys()
+        if not keys:
+            raise CompileError("no LLM API key configured")
+        models = [m for m in await _gemini_models(keys) if m not in _bad_models] or list(await _gemini_models(keys))
+        pairs = [(m, k) for m in models for k in keys]
+        model, key = pairs[_attempt % len(pairs)]
+        _attempt += 1
         cfg = {"temperature": 0, "responseMimeType": "application/json"}
         if "2.5" in model:
             cfg["thinkingConfig"] = {"thinkingBudget": int(os.getenv("GEMINI_THINKING", "0"))}
         r = await _http().post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            timeout=timeout, params={"key": os.environ["GEMINI_API_KEY"]},
+            timeout=timeout, params={"key": key},
             json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                   "contents": [{"role": "user", "parts": [{"text": user}]}],
                   "generationConfig": cfg})
+        if r.status_code == 404:
+            _bad_models.add(model)
+            print("model unavailable, skipping:", model, flush=True)
         r.raise_for_status()
         parts = r.json()["candidates"][0]["content"]["parts"]
         return "".join(x.get("text", "") for x in parts)
