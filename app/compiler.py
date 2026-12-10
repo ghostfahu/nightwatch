@@ -149,10 +149,12 @@ async def _ask_llm(text, timeout):
             cfg["thinkingConfig"] = {"thinkingBudget": int(os.getenv("GEMINI_THINKING", "0"))}
         r = await _http().post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            timeout=timeout, params={"key": key},
+            timeout=timeout, headers={"x-goog-api-key": key},
             json={"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                   "contents": [{"role": "user", "parts": [{"text": user}]}],
                   "generationConfig": cfg})
+        if r.status_code >= 400:
+            print("GEMINI ERROR", model, r.status_code, r.text[:300].replace("\n", " "), flush=True)
         if r.status_code == 404:
             _bad_models.add(model)
             print("model unavailable, skipping:", model, flush=True)
